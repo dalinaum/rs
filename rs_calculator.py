@@ -470,6 +470,7 @@ def run_market_analysis(market_key, target_date=None):
     rs_df = pd.DataFrame(columns=RS_DF_COLUMNS)
     stock_data_cache = {}      # {code: (name, data_df)}
     daily_raw_scores = {}      # {date_str: {code: raw_score}}
+    excluded = []              # 거래일 부족으로 RS를 산출하지 못한 (code, name, 거래일 수)
 
     for i in stock_list.itertuples():
         print(f"작업({i.Index}): {i.Code} / {i.Name}")
@@ -519,6 +520,9 @@ def run_market_analysis(market_key, target_date=None):
 
             close = data.set_index("Date").Close
             daily_raw_scores[i.Code] = score_series(close).tail(4 * quater)
+
+        else:
+            excluded.append((i.Code, i.Name, len(data)))
 
         print(f"today score: {today_score} / yesterday score: {yesterday_score}")
 
@@ -570,6 +574,8 @@ def run_market_analysis(market_key, target_date=None):
         [윌리엄 오닐의 Relative Strength Rating](https://www.williamoneil.com/proprietary-ratings-and-rankings/)에 기반하여 상대 강도를 계산했다.
         계산 방식에 대한 자세한 내용은 [여기](https://dalinaum.github.io/investment/2024/08/26/how-i-calculated-relative-strength.html)를 참고하라.
 
+        상대강도는 약 1년({quater * 4 + 1}거래일) 이상의 가격 이력이 필요하므로, 상장 후 1년이 지나지 않은 신규 상장 종목은 계산할 수 없어 아래 표에서 제외된다. 제외된 종목은 [표 아래 목록](#rs-excluded)에서 확인할 수 있다.
+
         ## {display_name} 상대강도
 
         |종목코드|이름|1년 전|종가|1년 수익률|상대강도|
@@ -591,6 +597,15 @@ def run_market_analysis(market_key, target_date=None):
                 pct_str = f"{pct:.1f}%"
             f.write(
                 f"|{c(i.Code, market_key)}|{i.Name}|{i.Close1:,}|{i.Close2:,}|{pct_str}|{i.RS} {change}|\n")
+
+        if excluded:
+            f.write(f'\n<details id="rs-excluded" markdown="1">\n'
+                    f'<summary>RS 산출 제외 종목 ({len(excluded)}개, 거래일 부족)</summary>\n\n'
+                    f'|종목코드|이름|거래일 수|\n|------|---|------|\n')
+            excluded.sort(key=lambda x: x[2])  # 로컬 변수 sorted가 내장 함수를 가리므로 list.sort 사용
+            for code, name, days in excluded:
+                f.write(f"|{code}|{name}|{days}/{quater * 4 + 1}|\n")
+            f.write("\n</details>\n")
 
     result_file_path = os.path.join(
         posts_dir, f"{date}-{slug}-trend-template.markdown")
