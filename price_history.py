@@ -141,6 +141,12 @@ def yahoo_has_no_data(exc):
     return isinstance(description, str) and description.startswith("Data doesn't exist for startDate")
 
 
+def quoted_price(value):
+    """목록의 종가를 숫자로 읽는다. 가격이 없으면("-") None."""
+    price = pd.to_numeric(value, errors="coerce")
+    return price if price > 0 else None
+
+
 def collect_adjustments(previous, current, previous_day, day, actions, *,
                         pending_path=Path("pending-price-checks.csv"), adjustments_path=ADJUSTMENTS):
     """Recheck unverified observations even after the daily listing file advances."""
@@ -154,10 +160,11 @@ def collect_adjustments(previous, current, previous_day, day, actions, *,
     for code in previous.index.intersection(current.index):
         old, new = previous.loc[code], current.loc[code]
         factor = share_factor(old.Stocks, new.Stocks)
-        if factor is None or min(old.Close, new.Close) <= 0:
+        old_close, new_close = quoted_price(old.Close), quoted_price(new.Close)
+        if factor is None or old_close is None or new_close is None:
             continue
         candidates[code, day] = {"code": code, "previous_date": previous_day, "date": day,
-                                 "previous_close": old.Close, "close": new.Close,
+                                 "previous_close": old_close, "close": new_close,
                                  "factor": factor, "market": new.Market}
     pending = []
     count = len(actions)

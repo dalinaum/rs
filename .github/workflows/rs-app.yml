@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       date:
-        description: "계산 기준일 (YYYY-MM-DD). 비우면 오늘."
+        description: "계산 기준일 (YYYY-MM-DD). 비우면 리포트가 없는 최근 마감 거래일."
         required: false
         default: ""
   
@@ -33,7 +33,8 @@ jobs:
         git config --local user.email "dalinaum@gmail.com"
         git config --local user.name "Dalinaum"
         git add .
-        git commit -m "[AUTO] Daily KOSPI RS rating"
+        # 계산할 날짜가 없던 실행은 바뀐 파일이 없다.
+        git diff --cached --quiet || git commit -m "[AUTO] Daily KOSPI RS rating"
     - name: Push
       uses: ad-m/github-push-action@master
       with:

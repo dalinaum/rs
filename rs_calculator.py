@@ -11,6 +11,7 @@ import datetime as dt
 import textwrap
 from pathlib import Path
 from collections import defaultdict
+from zoneinfo import ZoneInfo
 
 from price_history import (adjust_prices, atomic_csv, collect_adjustments, read_adjustments,
                            repair_cache_file, save_prices)
@@ -23,6 +24,12 @@ quater = 21 * 3
 # https://www.investopedia.com/articles/06/historicalvolatility.asp
 
 DATA_DIR_ROOT = "DATA"
+
+KST = ZoneInfo("Asia/Seoul")
+# 정규장은 15:30에 끝난다. 그 전에 받은 당일 일봉은 장중 가격이다.
+MARKET_CLOSE = dt.time(15, 40)
+# 한 번의 실행에서 확인하고 채우는 최근 거래일 수.
+BACKFILL_SESSIONS = 3
 
 RS_DF_COLUMNS = [
     'Code',
@@ -364,6 +371,24 @@ def generate_chart_html(code, name, data, charts_dir, rs_percentile_series, mark
         f.write(html)
 
 
+def closed_sessions(now=None):
+    """KST 기준으로 정규장이 끝난 최근 거래일을 오래된 순서로 돌려준다."""
+    now = now or dt.datetime.now(KST)
+    today = now.date().isoformat()
+    calendar = fdr.DataReader("NAVER:005930", now.date() - dt.timedelta(days=21), today)
+    days = [day.date().isoformat() for day in calendar.index]
+    if days and days[-1] == today and now.time() < MARKET_CLOSE:
+        days.pop()
+    return days
+
+
+def missing_reports(slug, sessions):
+    """최근 거래일 가운데 리포트가 아직 없는 날짜."""
+    posts = Path("docs/_posts")
+    return [day for day in sessions[-BACKFILL_SESSIONS:]
+            if not (posts / f"{day}-{slug}-rs.markdown").exists()]
+
+
 def market_listing(config, date, actions, historical):
     path = Path(config["list_filename"])
     reports = Path("docs/_posts")
@@ -391,6 +416,11 @@ def market_listing(config, date, actions, historical):
         return previous
     if historical:
         return current
+    if not (pd.to_numeric(current.Close, errors="coerce") > 0).any():
+        # 장 시작 전에 만들어진 목록은 종가가 전부 "-"이다. 비교할 가격이 없으므로
+        # 저장된 목록을 그대로 두고 다음 실행에서 다시 대조한다.
+        print(f"상장 목록에 종가가 없어 주식 수 대조를 건너뜁니다. {path}는 갱신하지 않습니다.")
+        return current
 
     previous_day = date
     if previous is not None:
@@ -400,7 +430,8 @@ def market_listing(config, date, actions, historical):
             previous_day = max((p.name[:10] for p in reports.glob(f"*-{slug}-rs.markdown")),
                                default=date)
     start = pd.Timestamp(previous_day) - pd.Timedelta(days=21)
-    calendar = fdr.DataReader("NAVER:005930", start, date)
+    # 목록은 계산 기준일이 아니라 지금 시점의 것이므로 기준일도 지금까지의 거래일로 잡는다.
+    calendar = fdr.DataReader("NAVER:005930", start, dt.datetime.now(KST).date().isoformat())
     prior_sessions = calendar.loc[:previous_day]
     if prior_sessions.empty:
         raise ValueError("FDR에서 상장 목록의 거래 기준일을 확인할 수 없습니다.")
@@ -422,19 +453,33 @@ def market_listing(config, date, actions, historical):
 
 
 def run_market_analysis(market_key, target_date=None):
+    """기준일을 지정하면 그 날짜를, 아니면 리포트가 없는 최근 마감 거래일을 차례로 계산한다."""
+    slug = MARKET_CONFIGS[market_key]['slug']
+    now = dt.datetime.now(KST)
+    today = now.date().isoformat()
+    if target_date:
+        if target_date > today or (target_date == today and now.time() < MARKET_CLOSE):
+            raise SystemExit(f"{target_date}은 아직 장이 끝나지 않아 계산할 수 없습니다.")
+        analyze_market(market_key, target_date, historical=target_date < today)
+        return
+    sessions = closed_sessions(now)
+    dates = missing_reports(slug, sessions)
+    if not dates:
+        print(f"{slug}: 최근 마감 거래일까지 리포트가 이미 있습니다. 계산할 날짜가 없습니다.")
+    for date in dates:
+        analyze_market(market_key, date, historical=date < sessions[-1])
+
+
+def analyze_market(market_key, date, historical):
     config = MARKET_CONFIGS[market_key]
     display_name = config['display_name']
     slug = config['slug']
     fetch_message = config['fetch_message']
 
-    if target_date:
-        now = dt.datetime.strptime(target_date, "%Y-%m-%d")
-    else:
-        now = dt.datetime.now()
-    date = now.strftime("%Y-%m-%d")
+    now = dt.datetime.strptime(date, "%Y-%m-%d")
+    print(f"{display_name} {date} 기준으로 계산합니다.")
     actions = read_adjustments()
     print(fetch_message)
-    historical = bool(target_date and date < dt.date.today().isoformat())
     stock_list = market_listing(config, date, actions, historical)
     print(stock_list.shape)
 
@@ -477,10 +522,9 @@ def run_market_analysis(market_key, target_date=None):
         filename = f"{i.Code}-{i.Name}.csv"
         file_path = os.path.join(data_dir, filename)
         data = pd.read_csv(file_path)
-        if target_date:
-            # 기준일 이후 행을 잘라내 과거 날짜로 재계산할 수 있게 한다.
-            data = data[pd.to_datetime(data['Date'], format='ISO8601').dt.normalize() <= pd.Timestamp(target_date)]
-            data = data.reset_index(drop=True)
+        # 기준일 이후 행을 잘라내 과거 날짜로 재계산할 수 있게 한다.
+        data = data[pd.to_datetime(data['Date'], format='ISO8601').dt.normalize() <= pd.Timestamp(date)]
+        data = data.reset_index(drop=True)
         today_score = calc_score(data)
         yesterday_score = calc_score(data, -2)
 

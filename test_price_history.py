@@ -13,7 +13,8 @@ import requests
 
 from price_history import (Adjustment, adjust_prices, collect_adjustments, confirm_adjustment,
                            read_adjustments, repair_cache_file, save_prices, share_factor)
-from rs_calculator import calc_score, chart_ranks, market_listing, run_market_analysis, score_series
+from rs_calculator import (KST, calc_score, chart_ranks, closed_sessions, market_listing,
+                           missing_reports, run_market_analysis, score_series)
 
 
 class PriceHistoryTests(unittest.TestCase):
@@ -150,6 +151,80 @@ class PriceHistoryTests(unittest.TestCase):
                 market_listing(config, "2026-11-21", {}, False)
                 self.assertEqual(pd.read_csv(path).SnapshotDate[0], self.day)
                 self.assertEqual(collect.call_args.args[2:4], (self.before, self.day))
+
+    def test_listing_without_prices_is_not_compared_or_saved(self):
+        # 장 시작 전에 만들어진 FDR 목록은 종가가 전부 "-"이다.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp, "kosdaq.csv")
+            listing = pd.DataFrame([dict(Code="474650", Market="KOSDAQ", Stocks=5757382, Close=16640)])
+            listing.assign(SnapshotDate=self.before).to_csv(path)
+            saved = path.read_bytes()
+            config = dict(list_filename=path, slug="kosdaq", target="KOSDAQ")
+            unpriced = listing.assign(Stocks=5766507, Close="-")
+            with (patch("rs_calculator.fdr.StockListing", return_value=unpriced),
+                  patch("rs_calculator.fdr.DataReader", side_effect=AssertionError),
+                  patch("rs_calculator.collect_adjustments") as collect,
+                  redirect_stdout(io.StringIO())):
+                self.assertIs(market_listing(config, self.day, {}, False), unpriced)
+            collect.assert_not_called()
+            self.assertEqual(saved, path.read_bytes())
+
+    def test_unpriced_row_is_skipped_when_share_count_changes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            paths = dict(pending_path=Path(tmp, "pending.csv"), adjustments_path=Path(tmp, "ledger.csv"))
+            old = pd.DataFrame([dict(Code="304840", Market="KOSDAQ", Stocks=20, Close=561),
+                                dict(Code="474650", Market="KOSDAQ", Stocks=20, Close=16640)])
+            new = old.assign(Stocks=10, Close=["1586", "-"])
+            with patch("price_history.fdr.DataReader", return_value=pd.DataFrame()) as read:
+                with self.assertLogs(level="WARNING"):
+                    collect_adjustments(old, new, self.before, self.day, {}, **paths)
+            self.assertEqual(read.call_count, 1)
+            pending = pd.read_csv(paths["pending_path"], dtype={"code": str})
+            self.assertEqual(pending[["code", "previous_close", "close"]].to_dict("records"),
+                             [dict(code="304840", previous_close=561, close=1586)])
+
+    def test_closed_sessions_exclude_today_until_the_close(self):
+        calendar = pd.DataFrame({"Close": 1}, index=self.days[-3:])
+        with patch("rs_calculator.fdr.DataReader", return_value=calendar):
+            day = datetime.datetime.fromisoformat(self.day).replace(tzinfo=KST)
+            self.assertEqual(closed_sessions(day.replace(hour=12, minute=37))[-1], self.before)
+            self.assertEqual(closed_sessions(day.replace(hour=15, minute=45))[-1], self.day)
+            late = day + datetime.timedelta(days=1, hours=3)
+            self.assertEqual(closed_sessions(late)[-1], self.day)
+
+    def test_late_run_fills_missing_sessions_oldest_first_and_skips_existing(self):
+        sessions = self.days[-4:].strftime("%Y-%m-%d").tolist()
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            os.chdir(tmp)
+            try:
+                posts = Path("docs/_posts")
+                posts.mkdir(parents=True)
+                (posts / f"{sessions[1]}-kospi-rs.markdown").write_text("")
+                self.assertEqual(missing_reports("kospi", sessions), sessions[2:])
+                with (patch("rs_calculator.closed_sessions", return_value=sessions),
+                      patch("rs_calculator.analyze_market") as analyze):
+                    run_market_analysis("KOSPI")
+                self.assertEqual([(call.args[1], call.kwargs["historical"]) for call in analyze.call_args_list],
+                                 [(sessions[2], True), (sessions[3], False)])
+                for day in sessions[2:]:
+                    (posts / f"{day}-kospi-rs.markdown").write_text("")
+                with (patch("rs_calculator.closed_sessions", return_value=sessions),
+                      patch("rs_calculator.analyze_market") as analyze, redirect_stdout(io.StringIO())):
+                    run_market_analysis("KOSPI")
+                analyze.assert_not_called()
+            finally:
+                os.chdir(cwd)
+
+    def test_explicit_date_before_the_close_is_rejected(self):
+        noon = datetime.datetime(2026, 12, 2, 12, 37, tzinfo=KST)
+        with (patch("rs_calculator.dt", wraps=datetime) as clock,
+              patch("rs_calculator.analyze_market") as analyze):
+            clock.datetime.now.return_value = noon
+            with self.assertRaises(SystemExit):
+                run_market_analysis("KOSPI", "2026-12-02")
+            run_market_analysis("KOSPI", "2026-12-01")
+        analyze.assert_called_once_with("KOSPI", "2026-12-01", historical=True)
 
     def test_normal_entry_point_preserves_both_market_charts(self):
         # Replay an existing report day offline using its archived constituents.
