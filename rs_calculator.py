@@ -376,9 +376,13 @@ def closed_sessions(now=None):
     now = now or dt.datetime.now(KST)
     today = now.date().isoformat()
     calendar = fdr.DataReader("NAVER:005930", now.date() - dt.timedelta(days=21), today)
+    if calendar.empty:
+        raise RuntimeError("거래일 조회 실패: NAVER:005930에서 빈 시세 응답을 받았습니다.")
     days = [day.date().isoformat() for day in calendar.index]
     if days and days[-1] == today and now.time() < MARKET_CLOSE:
         days.pop()
+    if not days:
+        raise RuntimeError("최근 마감 거래일을 확인할 수 없습니다.")
     return days
 
 
@@ -386,7 +390,8 @@ def missing_reports(slug, sessions):
     """최근 거래일 가운데 리포트가 아직 없는 날짜."""
     posts = Path("docs/_posts")
     return [day for day in sessions[-BACKFILL_SESSIONS:]
-            if not (posts / f"{day}-{slug}-rs.markdown").exists()]
+            if not all((posts / f"{day}-{slug}-{kind}.markdown").is_file()
+                       for kind in ("rs", "trend-template"))]
 
 
 def market_listing(config, date, actions, historical):
@@ -516,6 +521,7 @@ def analyze_market(market_key, date, historical):
     stock_data_cache = {}      # {code: (name, data_df)}
     daily_raw_scores = {}      # {date_str: {code: raw_score}}
     excluded = []              # 거래일 부족으로 RS를 산출하지 못한 (code, name, 거래일 수)
+    stale = []                 # 기준일 일봉 미확인 (code, name, 마지막 일봉 날짜)
 
     for i in stock_list.itertuples():
         print(f"작업({i.Index}): {i.Code} / {i.Name}")
@@ -525,6 +531,13 @@ def analyze_market(market_key, date, historical):
         # 기준일 이후 행을 잘라내 과거 날짜로 재계산할 수 있게 한다.
         data = data[pd.to_datetime(data['Date'], format='ISO8601').dt.normalize() <= pd.Timestamp(date)]
         data = data.reset_index(drop=True)
+        # 기준일 일봉이 없는 종목에 전일 종가로 당일 RS를 부여하지 않는다.
+        last_day = (pd.to_datetime(data['Date'].iloc[-1]).date().isoformat()
+                    if not data.empty else None)
+        if last_day != date:
+            stale.append((i.Code, i.Name, last_day or "없음"))
+            print(f"{i.Code}: {date} 일봉 없음 (마지막 일봉: {last_day})")
+            continue
         today_score = calc_score(data)
         yesterday_score = calc_score(data, -2)
 
@@ -569,6 +582,11 @@ def analyze_market(market_key, date, historical):
             excluded.append((i.Code, i.Name, len(data)))
 
         print(f"today score: {today_score} / yesterday score: {yesterday_score}")
+
+    print(f"{slug} {date} 기준일 일봉 확인: {len(stock_list) - len(stale)}/{len(stock_list)}종목; "
+          f"RS 산출 {len(rs_df)}종목, 이력 부족 {len(excluded)}종목, 기준일 일봉 없음 {len(stale)}종목")
+    if rs_df.empty:
+        raise RuntimeError(f"{slug} {date}: 기준일 시세로 RS를 산출할 수 있는 종목이 없습니다.")
 
     rs_df['Rank'] = rs_df['Score'].rank()
     rs_df['RS'] = (rs_df['Rank'] * 98 / len(rs_df)).apply(np.int64) + 1
@@ -618,7 +636,7 @@ def analyze_market(market_key, date, historical):
         [윌리엄 오닐의 Relative Strength Rating](https://www.williamoneil.com/proprietary-ratings-and-rankings/)에 기반하여 상대 강도를 계산했다.
         계산 방식에 대한 자세한 내용은 [여기](https://dalinaum.github.io/investment/2024/08/26/how-i-calculated-relative-strength.html)를 참고하라.
 
-        상대강도는 약 1년({quater * 4 + 1}거래일) 이상의 가격 이력이 필요하므로, 상장 후 1년이 지나지 않은 신규 상장 종목은 계산할 수 없어 아래 표에서 제외된다. 제외된 종목은 [표 아래 목록](#rs-excluded)에서 확인할 수 있다.
+        상대강도는 약 1년({quater * 4 + 1}거래일) 이상의 가격 이력이 필요하므로, 상장 후 1년이 지나지 않은 신규 상장 종목은 계산할 수 없어 아래 표에서 제외된다. 기준일 일봉이 없는 종목도 제외한다. 제외 내역은 표 아래에 표시한다.
 
         ## {display_name} 상대강도
 
@@ -649,6 +667,14 @@ def analyze_market(market_key, date, historical):
             excluded.sort(key=lambda x: x[2])  # 로컬 변수 sorted가 내장 함수를 가리므로 list.sort 사용
             for code, name, days in excluded:
                 f.write(f"|{code}|{name}|{days}/{quater * 4 + 1}|\n")
+            f.write("\n</details>\n")
+
+        if stale:
+            f.write(f'\n<details id="rs-stale" markdown="1">\n'
+                    f'<summary>기준일 일봉 미확인 종목 ({len(stale)}개)</summary>\n\n'
+                    f'|종목코드|이름|마지막 일봉 날짜|\n|------|---|------|\n')
+            for code, name, last_day in stale:
+                f.write(f"|{code}|{name}|{last_day}|\n")
             f.write("\n</details>\n")
 
     result_file_path = os.path.join(

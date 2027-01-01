@@ -192,6 +192,13 @@ class PriceHistoryTests(unittest.TestCase):
             late = day + datetime.timedelta(days=1, hours=3)
             self.assertEqual(closed_sessions(late)[-1], self.day)
 
+    def test_empty_calendar_is_error_not_success(self):
+        with (patch("rs_calculator.fdr.DataReader", return_value=pd.DataFrame()),
+              patch("rs_calculator.analyze_market") as analyze):
+            with self.assertRaisesRegex(RuntimeError, "거래일 조회 실패"):
+                run_market_analysis("KOSPI")
+            analyze.assert_not_called()
+
     def test_late_run_fills_missing_sessions_oldest_first_and_skips_existing(self):
         sessions = self.days[-4:].strftime("%Y-%m-%d").tolist()
         with tempfile.TemporaryDirectory() as tmp:
@@ -201,6 +208,8 @@ class PriceHistoryTests(unittest.TestCase):
                 posts = Path("docs/_posts")
                 posts.mkdir(parents=True)
                 (posts / f"{sessions[1]}-kospi-rs.markdown").write_text("")
+                self.assertEqual(missing_reports("kospi", sessions), sessions[1:])
+                (posts / f"{sessions[1]}-kospi-trend-template.markdown").write_text("")
                 self.assertEqual(missing_reports("kospi", sessions), sessions[2:])
                 with (patch("rs_calculator.closed_sessions", return_value=sessions),
                       patch("rs_calculator.analyze_market") as analyze):
@@ -209,6 +218,7 @@ class PriceHistoryTests(unittest.TestCase):
                                  [(sessions[2], True), (sessions[3], False)])
                 for day in sessions[2:]:
                     (posts / f"{day}-kospi-rs.markdown").write_text("")
+                    (posts / f"{day}-kospi-trend-template.markdown").write_text("")
                 with (patch("rs_calculator.closed_sessions", return_value=sessions),
                       patch("rs_calculator.analyze_market") as analyze, redirect_stdout(io.StringIO())):
                     run_market_analysis("KOSPI")
@@ -225,6 +235,45 @@ class PriceHistoryTests(unittest.TestCase):
                 run_market_analysis("KOSPI", "2026-12-02")
             run_market_analysis("KOSPI", "2026-12-01")
         analyze.assert_called_once_with("KOSPI", "2026-12-01", historical=True)
+
+    def test_target_date_missing_does_not_rank_previous_close(self):
+        listing = pd.DataFrame([dict(Code="005930", Name="삼성전자"),
+                                dict(Code="000660", Name="SK하이닉스")])
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            os.chdir(tmp)
+            try:
+                posts = Path("docs/_posts")
+                posts.mkdir(parents=True)
+                with (patch("rs_calculator.market_listing", return_value=listing),
+                      patch("rs_calculator.fdr.DataReader", side_effect=[self.prices, self.prices.iloc[:-1]]),
+                      patch("rs_calculator.time.sleep"), redirect_stdout(io.StringIO())):
+                    run_market_analysis("KOSPI", self.day)
+                report = (posts / f"{self.day}-kospi-rs.markdown").read_text()
+                ranked, excluded = report.split('<details id="rs-stale"')
+                self.assertIn("005930", ranked)
+                self.assertNotIn("000660", ranked)
+                self.assertIn(f"|000660|SK하이닉스|{self.before}|", excluded)
+                self.assertTrue((posts / f"{self.day}-kospi-trend-template.markdown").is_file())
+            finally:
+                os.chdir(cwd)
+
+    def test_all_stale_prices_fail_before_writing_reports(self):
+        listing = pd.DataFrame([dict(Code="005930", Name="삼성전자")])
+        with tempfile.TemporaryDirectory() as tmp:
+            cwd = Path.cwd()
+            os.chdir(tmp)
+            try:
+                posts = Path("docs/_posts")
+                posts.mkdir(parents=True)
+                with (patch("rs_calculator.market_listing", return_value=listing),
+                      patch("rs_calculator.fdr.DataReader", return_value=self.prices.iloc[:-1]),
+                      patch("rs_calculator.time.sleep"), redirect_stdout(io.StringIO())):
+                    with self.assertRaisesRegex(RuntimeError, "기준일 시세로 RS"):
+                        run_market_analysis("KOSPI", self.day)
+                self.assertFalse(list(posts.glob("*.markdown")))
+            finally:
+                os.chdir(cwd)
 
     def test_normal_entry_point_preserves_both_market_charts(self):
         # Replay an existing report day offline using its archived constituents.
